@@ -25,6 +25,10 @@ class Manager:
         self.assignment: dict | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._on_change_cb = None
+
+    def on_quorum_change(self, callback) -> None:
+        self._on_change_cb = callback
 
     def _post(self, path: str, body: dict, timeout: float = 30.0) -> dict:
         req = urllib.request.Request(
@@ -57,6 +61,12 @@ class Manager:
                     with self.lock:
                         self.assignment = a
                         self.cv.notify_all()
+                    cb = self._on_change_cb
+                    if cb is not None:
+                        try:
+                            cb(a)
+                        except Exception:
+                            pass
             except Exception:
                 pass
             self._stop.wait(self.hb_interval)

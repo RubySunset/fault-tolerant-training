@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 import torch
 import torch.distributed as dist
+import torch.distributed.distributed_c10d as c10d
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 
 from ftt.checkpoint import load_if_exists, prune, save
@@ -55,6 +56,16 @@ def build_model(cfg: GPTConfig, device: torch.device, seed: int) -> torch.nn.Mod
     return model
 
 
+def abort_active_pg() -> None:
+    if not dist.is_initialized():
+        return
+    try:
+        pg = c10d._get_default_group()
+        c10d._abort_process_group(pg)
+    except Exception:
+        pass
+
+
 def main() -> int:
     args = parse_args()
     local_rank = args.local_rank
@@ -66,15 +77,26 @@ def main() -> int:
     worker_id = f"{socket.gethostname()}:{local_rank}"
 
     mgr = Manager(args.lighthouse, worker_id, my_ip)
+    # When the heartbeat thread sees a new quorum, abort the active NCCL
+    # collective so the main thread can break out and rebuild.
+    mgr.on_quorum_change(lambda _a: abort_active_pg())
     a = mgr.join(wait_s=120.0)
     mgr.start()
     print(f"[{worker_id}] joined v={a['version']} rank={a['rank']}/{a['world_size']} master={a['master_addr']}:{a['master_port']}", flush=True)
 
     cfg = GPTConfig()
     step = 0
+    done = False
 
-    try:
-        while True:
+    while not done:
+        # Take the latest assignment in case the hb thread updated it after join.
+        latest = mgr.current()
+        if latest and latest["version"] > a["version"]:
+            a = latest
+
+        model = optim = loader = None
+        rebuild_reason = None
+        try:
             init_pg(a, local_rank, args.nccl_timeout_s)
             model = build_model(cfg, device, args.seed)
             optim = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95))
@@ -85,14 +107,13 @@ def main() -> int:
             if a["rank"] == 0:
                 print(f"[v{a['version']} rank0] world={a['world_size']} resume_step={step}", flush=True)
 
-            quorum_changed = False
             last_log = time.time()
             while step < args.steps:
                 cur = mgr.current()
                 if cur is not None and cur["version"] != a["version"]:
-                    print(f"[v{a['version']} rank{a['rank']}] quorum change → v{cur['version']} world={cur['world_size']}", flush=True)
+                    print(f"[v{a['version']} rank{a['rank']}] graceful change → v{cur['version']} world={cur['world_size']}", flush=True)
                     a = cur
-                    quorum_changed = True
+                    rebuild_reason = "graceful"
                     break
 
                 x, y = loader.next_batch()
@@ -111,21 +132,36 @@ def main() -> int:
                 if step % args.ckpt_every == 0:
                     save(args.ckpt_dir, step, model, optim)
                     prune(args.ckpt_dir, args.keep)
+            else:
+                done = True
+        except Exception as e:
+            rebuild_reason = f"abort:{type(e).__name__}"
+            print(f"[v{a['version']} rank{a['rank']}] collective aborted: {type(e).__name__}: {e}", flush=True)
 
-            del model, optim, loader
-            torch.cuda.empty_cache()
+        del model, optim, loader
+        torch.cuda.empty_cache()
+        if dist.is_initialized():
             try:
                 dist.destroy_process_group()
             except Exception:
                 pass
 
-            if step >= args.steps:
-                break
-            if not quorum_changed:
-                break
-    finally:
-        mgr.stop()
+        if done:
+            break
 
+        if rebuild_reason and rebuild_reason.startswith("abort"):
+            # we caught the abort before the hb thread published the new assignment;
+            # block briefly until the new one shows up.
+            cur = mgr.current()
+            if cur is None or cur["version"] == a["version"]:
+                cur = mgr.wait_for_new_assignment(a["version"], timeout=120.0)
+            if cur is None:
+                print(f"[{worker_id}] no new quorum within 120s, exiting", flush=True)
+                mgr.stop()
+                return 1
+            a = cur
+
+    mgr.stop()
     if a["rank"] == 0:
         print(f"[v{a['version']} rank0] done at step {step}", flush=True)
     return 0
