@@ -1,56 +1,46 @@
-# fault-tolerant-training
+# Fault-tolerant LLM training
 
-Sync FSDP2 training of a tiny GPT with DCP sharded checkpoints. Two modes:
+Synchronous FSDP2 training of a tiny GPT with DCP sharded checkpoints. Two modes:
 
-- **Baseline** (`ftt/train.py`, torchrun-launched). Any worker failure → whole
-  job dies → relaunch resumes from last checkpoint.
-- **FT mode** (`ftt/train_ft.py` + `ftt/lighthouse.py`). External lighthouse
-  owns membership + quorum versioning; workers heartbeat and rebuild FSDP +
-  reload DCP whenever the quorum changes. Each worker runs under a per-process
-  supervisor that respawns on non-zero exit.
+- Baseline (`ftt/train.py`, torchrun): worker death -> job dies -> relaunch resumes from disk.
+- FT (Fault-Tolerant) mode (`ftt/train_ft.py` + `ftt/lighthouse.py`): external lighthouse owns membership; workers heartbeat and rebuild FSDP + reload DCP on quorum changes; per-process supervisor respawns on non-zero exit.
 
-## Layout
+## Codebase structure
 
 ```
 ftt/
   model.py        tiny GPT (3.25M params)
-  data.py         random-token loader
+  data.py         random-token loader (model quality is irrelevant for this project)
   checkpoint.py   DCP sharded save/load
   train.py        baseline trainer (torchrun)
-  lighthouse.py   FT mode: standalone HTTP server (membership + quorum)
-  manager.py      FT mode: trainer-side client (heartbeat + quorum cache)
-  train_ft.py     FT mode: trainer that rebuilds on quorum change
-scripts/          launch / sync / kill helpers
+  lighthouse.py   FT mode: HTTP membership + quorum server
+  manager.py      FT mode: trainer-side heartbeat client
+  train_ft.py     FT mode: rebuild-on-quorum-change trainer
+scripts/          misc helper scripts: launch / sync / kill
 ```
 
-## Install (each node, /home is not shared between komodo01 and komodo03)
+## Install
+
+Before running anything, enter Python environment and install dependencies:
 
 ```
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-## Run — single node
-
-Default: 2 GPUs, FSDP2 across them.
+## Baseline — single node
 
 ```
 NPROC=2 ./scripts/launch_local.sh --steps 200 --ckpt-every 50 --log-every 20
 ```
 
-Resume is automatic: rerun the same command and it picks up `checkpoints/LATEST`.
+Resume is automatic - if you rerun the same command, it will detect `checkpoints/LATEST`.
 
-## Run — multi-node (komodo01 + komodo03)
-
-Sync code to komodo03 first (venv stays local on each box):
+## Baseline — multi-node (komodo01 + komodo03)
 
 ```
 ./scripts/sync_to_komodo03.sh
-```
 
-Launch — node 0 on komodo01, node 1 on komodo03:
-
-```
 # komodo01
 NODE_RANK=0 NPROC=2 NNODES=2 ./scripts/launch_multi.sh --steps 100
 
@@ -60,61 +50,44 @@ ssh komodo03 'cd fault-tolerant-training && \
     ./scripts/launch_multi.sh --steps 100'
 ```
 
-Rendezvous is static on `192.168.10.219:29500`. NCCL is pinned to `enp3s0f1`
-(set via `NCCL_SOCKET_IFNAME` in `launch_multi.sh`).
-
-## Failure-injection demo
+## Baseline failure demo
 
 ```
 rm -rf checkpoints
-
-# terminal A — train, save every 10 steps
-NPROC=2 ./scripts/launch_local.sh --steps 1000 --ckpt-every 10 --log-every 10
-
-# terminal B — kill local-rank 1 after 5s
+NPROC=2 ./scripts/launch_local.sh --steps 1000 --ckpt-every 10 --log-every 10 &
 ./scripts/kill_worker.sh 5 1
 ```
 
-Expected: terminal A dies with `ChildFailedError` / `exitcode: -9`. Rerunning
-the same launch command picks up from the last saved step.
+Job dies with `ChildFailedError`; rerun the launch to resume from the last checkpoint.
 
-## FT mode (lighthouse-orchestrated)
+## FT mode
 
 ```
-# terminal A — lighthouse on komodo01
+# lighthouse on komodo01
 MIN_REPLICAS=2 ./scripts/start_lighthouse.sh
 
-# terminal B — workers (no torchrun; per-worker supervisor respawns on death)
+# workers (any node; supervisor respawns on death)
 NPROC=3 LIGHTHOUSE=http://127.0.0.1:8765 ./scripts/launch_ft.sh \
     --steps 600 --ckpt-every 10 --log-every 10
 ```
 
-Lighthouse responsibilities: heartbeat tracking (5s timeout), quorum versioning,
-rank assignment within a quorum, master-addr/port allocation per version.
-Workers re-fetch `mgr.current()` each step and rebuild PG + FSDP + reload DCP
-when the version changes. Logs land in `/tmp/ftt_<host>_w<i>.log`.
+Workers heartbeat every 1s, eviction occours if there's no response after 5s. Logs at `/tmp/ftt_<host>_w<i>.log`.
 
-### What FT mode currently demonstrates
+The trainer registers an `on_quorum_change` callback so the heartbeat thread aborts the active NCCL PG (`_abort_process_group`) when a new version is published; the main thread catches the resulting exception, tears down model/optim, rebuilds at the new world, and reloads DCP.
 
-- Lighthouse forms a quorum once `MIN_REPLICAS` workers have joined; rebumps
-  the version every time membership changes.
-- Workers gracefully tear down their FSDP + PG and reinit at the new world
-  size when the quorum version changes (verified with a late joiner).
-- A dead worker is evicted at `TIMEOUT_S` (default 5s), version bumps,
-  surviving workers see the new world size.
+## FT failure demo
 
-### Known limitation
+```
+ssh komodo03 /tmp/ftt_test_v3.sh
+```
 
-After a hard `kill -9`, NCCL collectives on the survivors do not raise
-cleanly — the GPU kernel is uncancellable, and the dying process leaks a
-CUDA context that prevents the supervisor's respawned worker from binding
-the same GPU. This is the well-known PyTorch+NCCL gap that motivates
-proactive `pg._abort()` from a side thread + warm spares — that's the next
-milestone, not this one.
+Verified: 3 workers train at world=3 -> kill rank 2 -> eviction at +5 s -> survivors rebuild at world=2 in ≈ 7 s -> resume from last DCP checkpoint.
+
+## Known issues
+
+- The killed worker's supervisor will re-`/join` with the same `worker_id` and refresh `last_hb`, blocking eviction. Workaround: `MAX_RESTARTS=0`. Fix: include PID in `worker_id`.
+- The rebuilt PG also hangs after a few steps — leftover NCCL state in-process bleeds across init/destroy cycles. Fix: use `dist.new_group()` per version instead of recreating the default group.
 
 ## Knobs
 
-`ftt/train.py` and `ftt/train_ft.py` share: `--steps`, `--batch`, `--lr`,
-`--ckpt-dir`, `--ckpt-every`, `--keep`, `--log-every`, `--seed`.
-`train_ft.py` adds `--lighthouse`, `--local-rank`, `--nccl-timeout-s`.
-Model size lives in `ftt/model.py:GPTConfig`.
+Trainers share `--steps --batch --lr --ckpt-dir --ckpt-every --keep --log-every --seed`. `train_ft.py` adds `--lighthouse --local-rank --nccl-timeout-s`. Model in `ftt/model.py:GPTConfig`.
